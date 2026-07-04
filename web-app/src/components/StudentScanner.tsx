@@ -5,7 +5,7 @@ import { getDeviceId } from '../utils/device'
 import { checkMockLocation } from '../utils/mockLocation'
 import { checkDeveloperOptions } from '../utils/developerOptions'
 import { sendParentEmail } from '../utils/emailNotification'
-import { sendFrameToNative, startNativeLivenessCheck, isNativeBridgeAvailable } from '../utils/liveness'
+import { LivenessChecker, GestureResult } from '../utils/liveness-detector'
 
 interface Props {
   onBack: () => void
@@ -51,10 +51,11 @@ export default function StudentScanner({ onBack, pinValue }: Props) {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const captureTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
-  const livenessSessionIdRef = useRef<string>('')
   const noFaceSecondsRef = useRef(0)
   const noFaceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const capturedDataRef = useRef<{ sessionId: string; studentId: string; studentName: string; role: string; section: string; faceFrameUrl?: string } | null>(null)
+  const livenessCheckerRef = useRef<LivenessChecker | null>(null)
+  const challengeGestureRef = useRef<string>('')
 
   useEffect(() => {
     return () => {
@@ -63,6 +64,7 @@ export default function StudentScanner({ onBack, pinValue }: Props) {
       if (timerRef.current) clearTimeout(timerRef.current)
       if (captureTimerRef.current) clearInterval(captureTimerRef.current)
       if (noFaceTimerRef.current) clearInterval(noFaceTimerRef.current)
+      livenessCheckerRef.current?.stop()
     }
   }, [])
 
@@ -236,29 +238,16 @@ export default function StudentScanner({ onBack, pinValue }: Props) {
       section: devReg.section || ''
     }
 
-    try {
-      const resp = await fetch(`${BACKEND_URL}/api/startLivenessSession`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          role: 'student',
-          studentId: devReg.student_id,
-          studentName: devReg.student_name
-        })
-      })
-      const data = await resp.json()
-      if (data.sessionId) {
-        livenessSessionIdRef.current = data.sessionId
-        setLivenessPrompt(data.prompt.instruction)
-        setScanPhase('liveness')
-      } else {
-        setErrorMsg('Liveness check unavailable.')
-        setScanPhase('fail')
-      }
-    } catch {
-      setErrorMsg('Liveness check unavailable.')
-      setScanPhase('fail')
-    }
+    // Pick a random challenge locally — fully on-device, no backend needed
+    const challenges = [
+      { gesture: 'nod', instruction: 'Please nod your head' },
+      { gesture: 'turn_left', instruction: 'Please turn your head left' },
+      { gesture: 'turn_right', instruction: 'Please turn your head right' }
+    ]
+    const challenge = challenges[Math.floor(Math.random() * challenges.length)]
+    challengeGestureRef.current = challenge.gesture
+    setLivenessPrompt(challenge.instruction)
+    setScanPhase('liveness')
   }
 
   async function stopScanner() {
@@ -269,113 +258,86 @@ export default function StudentScanner({ onBack, pinValue }: Props) {
     setLivenessResult('scanning')
     setLivenessProgress(0)
     setLivenessScore(0)
-    setLivenessReason('')
+    setLivenessReason('Loading face model…')
     noFaceSecondsRef.current = 0
-    frameCountRef.current = 0
 
-    if (isNativeBridgeAvailable()) {
-      startNativeLivenessCheck()
-    }
+    if (!videoRef.current) return
+
+    // No-face timeout: if no face is detected for 15 consecutive seconds, fail
+    noFaceTimerRef.current = setInterval(() => {
+      noFaceSecondsRef.current++
+      if (noFaceSecondsRef.current >= 15) {
+        cleanupLiveness()
+        setScanPhase('liveness-timeout')
+      }
+    }, 1000)
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 320, height: 240 } })
-      streamRef.current = stream
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream
-        videoRef.current.play()
-      }
-    } catch {
-      setErrorMsg('Front camera access denied.')
-      setScanPhase('fail')
-      return
-    }
-
-    captureTimerRef.current = setInterval(captureLivenessFrame, 800)
-  }
-
-  const frameCountRef = useRef(0)
-
-  async function captureLivenessFrame() {
-    if (!videoRef.current || livenessResult !== 'scanning') return
-
-    const canvas = document.createElement('canvas')
-    canvas.width = videoRef.current.videoWidth || 320
-    canvas.height = videoRef.current.videoHeight || 240
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-    ctx.drawImage(videoRef.current, 0, 0)
-    const b64 = canvas.toDataURL('image/jpeg', 0.7).split(',')[1]
-
-    frameCountRef.current++
-    setLivenessProgress(frameCountRef.current)
-
-    if (isNativeBridgeAvailable()) {
-      try {
-        const data = await sendFrameToNative(b64)
-        if (data.success) {
+      const checker = new LivenessChecker({
+        videoElement: videoRef.current,
+        onGesture: (result: GestureResult) => {
           noFaceSecondsRef.current = 0
-          
-          const instr = livenessPrompt.toLowerCase()
-          let matched = false
-          if (instr.includes('nod') && data.gesture === 'NOD') matched = true
-          else if (instr.includes('left') && data.gesture === 'TURN_LEFT') matched = true
-          else if (instr.includes('right') && data.gesture === 'TURN_RIGHT') matched = true
-          else if (instr.includes('turn') && (data.gesture === 'TURN_LEFT' || data.gesture === 'TURN_RIGHT')) matched = true
+
+          const target = challengeGestureRef.current
+          const isTurn = target === 'turn_left' || target === 'turn_right'
+          const rangeVal = isTurn ? result.yawRange : result.pitchRange
+          const threshold = isTurn ? 14 : 10
+          const progressScore = Math.min(Math.round((rangeVal / threshold) * 80), 95)
+
+          setLivenessScore(progressScore)
+          setLivenessProgress(Math.min(Math.round(rangeVal), 20))
+
+          if (result.gesture !== 'none') {
+            setLivenessReason(`Detected: ${result.gesture.replace('_', ' ')}`)
+          } else {
+            setLivenessReason(`Detecting… keep moving (pitch: ${result.pitch.toFixed(1)}°, yaw: ${result.yaw.toFixed(1)}°)`)
+          }
+
+          // Check if the challenge is matched
+          const matched =
+            (target === 'nod' && result.gesture === 'nod') ||
+            (target === 'turn_left' && result.gesture === 'turn_left') ||
+            (target === 'turn_right' && result.gesture === 'turn_right') ||
+            (target === 'turn_left' && result.gesture === 'turn_right') ||
+            (target === 'turn_right' && result.gesture === 'turn_left')
 
           if (matched) {
             setLivenessScore(100)
             setLivenessReason('Liveness check passed!')
-            finishLiveness(100)
-            return
-          } else {
-            const isTurnPrompt = instr.includes('turn') || instr.includes('left') || instr.includes('right')
-            const rangeVal = isTurnPrompt ? data.yawRange : data.pitchRange
-            const progressScore = Math.min(Math.round((rangeVal / (isTurnPrompt ? 15 : 12)) * 80), 90)
-            setLivenessScore(progressScore)
-            setLivenessReason(`Detecting... Keep moving (${data.gesture})`)
+            finishLiveness(true)
           }
-        } else {
-          setLivenessReason(data.error || 'No face detected')
+        },
+        onNoFace: () => {
+          setLivenessReason('No face detected — center your face in frame')
+        },
+        onError: (err: Error) => {
+          setErrorMsg(`Face detection error: ${err.message}`)
+          cleanupLiveness()
+          setScanPhase('fail')
         }
-      } catch (err) {
-        setLivenessReason('Analysis failed')
-      }
-    } else {
-      try {
-        const resp = await fetch(`${BACKEND_URL}/api/sendFrameForAnalysis`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sessionId: livenessSessionIdRef.current, frameBase64: b64 })
-        })
-        const data = await resp.json()
-        setLivenessScore(data.score)
-        setLivenessReason(data.reason)
-        if (data.isLive) noFaceSecondsRef.current = 0
-      } catch {}
-    }
+      })
 
-    if (frameCountRef.current >= 6) {
-      finishLiveness()
+      livenessCheckerRef.current = checker
+      await checker.start()
+      setLivenessReason('Waiting for gesture…')
+    } catch {
+      setErrorMsg('Front camera access denied or face model failed to load.')
+      setScanPhase('fail')
     }
   }
 
-  async function finishLiveness(overrideScore?: number) {
+  async function finishLiveness(passed: boolean) {
     cleanupLiveness()
     const c = capturedDataRef.current
     if (!c) { setScanPhase('success'); return }
 
-    const finalScore = overrideScore !== undefined ? overrideScore : livenessScore
-    setLivenessResult(finalScore >= 60 ? 'pass' : 'fail')
+    setLivenessResult(passed ? 'pass' : 'fail')
 
-    try {
-      const resp = await fetch(`${BACKEND_URL}/api/submitAttendance`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: livenessSessionIdRef.current, qrSessionId: c.sessionId, qrData: c.studentId, role: c.role })
-      })
-      const data = await resp.json()
-      if (data.frameUrl) c.faceFrameUrl = data.frameUrl
-    } catch {}
+    if (!passed) {
+      setErrorMsg('Liveness check failed.')
+      setScanPhase('fail')
+      return
+    }
 
     const { data: inserted } = await supabase()
       .from('attendance_records')
@@ -384,7 +346,7 @@ export default function StudentScanner({ onBack, pinValue }: Props) {
         student_id: c.studentId,
         student_name: c.studentName,
         section: c.section,
-        face_frame_url: c.faceFrameUrl || null,
+        face_frame_url: null,
         is_mock_location: false
       })
       .select('id')
@@ -398,9 +360,9 @@ export default function StudentScanner({ onBack, pinValue }: Props) {
   }
 
   function cleanupLiveness() {
+    if (livenessCheckerRef.current) { livenessCheckerRef.current.stop(); livenessCheckerRef.current = null }
     if (captureTimerRef.current) { clearInterval(captureTimerRef.current); captureTimerRef.current = null }
     if (noFaceTimerRef.current) { clearInterval(noFaceTimerRef.current); noFaceTimerRef.current = null }
-    stopFrontCamera()
   }
 
   function stopFrontCamera() {
@@ -425,6 +387,7 @@ export default function StudentScanner({ onBack, pinValue }: Props) {
     setLivenessProgress(0)
     setLivenessResult('scanning')
     setEmailStatus('idle')
+    challengeGestureRef.current = ''
     setScanPhase('idle')
     checkGeo()
   }
@@ -483,7 +446,7 @@ export default function StudentScanner({ onBack, pinValue }: Props) {
                 </div>
                 <div className="liveness-bar-label">{livenessScore}/100 · {livenessReason || 'Analyzing…'}</div>
               </div>
-              <div className="liveness-status">Scanning face… ({livenessProgress}/6)</div>
+              <div className="liveness-status">{livenessReason || 'Initializing…'}</div>
             </>
           )}
           {scanPhase === 'liveness-timeout' && (
