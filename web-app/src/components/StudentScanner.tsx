@@ -4,6 +4,8 @@ import { supabase } from '../services/supabase'
 import { getDeviceId } from '../utils/device'
 import { checkMockLocation } from '../utils/mockLocation'
 import { checkDeveloperOptions } from '../utils/developerOptions'
+import { sendParentEmail } from '../utils/emailNotification'
+import { sendFrameToNative, startNativeLivenessCheck, isNativeBridgeAvailable } from '../utils/liveness'
 
 interface Props {
   onBack: () => void
@@ -40,6 +42,8 @@ export default function StudentScanner({ onBack, pinValue }: Props) {
   const [livenessProgress, setLivenessProgress] = useState(0)
   const [livenessResult, setLivenessResult] = useState<'scanning' | 'pass' | 'fail'>('scanning')
   const [alreadyCheckedIn, setAlreadyCheckedIn] = useState(false)
+  const [emailStatus, setEmailStatus] = useState<'idle' | 'sending' | 'sent' | 'failed'>('idle')
+
   const scannerRef = useRef<Html5Qrcode | null>(null)
   const capturedRef = useRef<QrPayload[]>([])
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -61,6 +65,8 @@ export default function StudentScanner({ onBack, pinValue }: Props) {
       if (noFaceTimerRef.current) clearInterval(noFaceTimerRef.current)
     }
   }, [])
+
+
 
   useEffect(() => {
     if (scanPhase === 'scanning') startCamera()
@@ -267,6 +273,10 @@ export default function StudentScanner({ onBack, pinValue }: Props) {
     noFaceSecondsRef.current = 0
     frameCountRef.current = 0
 
+    if (isNativeBridgeAvailable()) {
+      startNativeLivenessCheck()
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 320, height: 240 } })
       streamRef.current = stream
@@ -299,29 +309,63 @@ export default function StudentScanner({ onBack, pinValue }: Props) {
     frameCountRef.current++
     setLivenessProgress(frameCountRef.current)
 
-    try {
-      const resp = await fetch(`${BACKEND_URL}/api/sendFrameForAnalysis`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: livenessSessionIdRef.current, frameBase64: b64 })
-      })
-      const data = await resp.json()
-      setLivenessScore(data.score)
-      setLivenessReason(data.reason)
-      if (data.isLive) noFaceSecondsRef.current = 0
-    } catch {}
+    if (isNativeBridgeAvailable()) {
+      try {
+        const data = await sendFrameToNative(b64)
+        if (data.success) {
+          noFaceSecondsRef.current = 0
+          
+          const instr = livenessPrompt.toLowerCase()
+          let matched = false
+          if (instr.includes('nod') && data.gesture === 'NOD') matched = true
+          else if (instr.includes('left') && data.gesture === 'TURN_LEFT') matched = true
+          else if (instr.includes('right') && data.gesture === 'TURN_RIGHT') matched = true
+          else if (instr.includes('turn') && (data.gesture === 'TURN_LEFT' || data.gesture === 'TURN_RIGHT')) matched = true
+
+          if (matched) {
+            setLivenessScore(100)
+            setLivenessReason('Liveness check passed!')
+            finishLiveness(100)
+            return
+          } else {
+            const isTurnPrompt = instr.includes('turn') || instr.includes('left') || instr.includes('right')
+            const rangeVal = isTurnPrompt ? data.yawRange : data.pitchRange
+            const progressScore = Math.min(Math.round((rangeVal / (isTurnPrompt ? 15 : 12)) * 80), 90)
+            setLivenessScore(progressScore)
+            setLivenessReason(`Detecting... Keep moving (${data.gesture})`)
+          }
+        } else {
+          setLivenessReason(data.error || 'No face detected')
+        }
+      } catch (err) {
+        setLivenessReason('Analysis failed')
+      }
+    } else {
+      try {
+        const resp = await fetch(`${BACKEND_URL}/api/sendFrameForAnalysis`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: livenessSessionIdRef.current, frameBase64: b64 })
+        })
+        const data = await resp.json()
+        setLivenessScore(data.score)
+        setLivenessReason(data.reason)
+        if (data.isLive) noFaceSecondsRef.current = 0
+      } catch {}
+    }
 
     if (frameCountRef.current >= 6) {
       finishLiveness()
     }
   }
 
-  async function finishLiveness() {
+  async function finishLiveness(overrideScore?: number) {
     cleanupLiveness()
     const c = capturedDataRef.current
     if (!c) { setScanPhase('success'); return }
 
-    setLivenessResult(livenessScore >= 60 ? 'pass' : 'fail')
+    const finalScore = overrideScore !== undefined ? overrideScore : livenessScore
+    setLivenessResult(finalScore >= 60 ? 'pass' : 'fail')
 
     try {
       const resp = await fetch(`${BACKEND_URL}/api/submitAttendance`, {
@@ -333,7 +377,7 @@ export default function StudentScanner({ onBack, pinValue }: Props) {
       if (data.frameUrl) c.faceFrameUrl = data.frameUrl
     } catch {}
 
-    await supabase()
+    const { data: inserted } = await supabase()
       .from('attendance_records')
       .insert({
         session_id: c.sessionId,
@@ -343,8 +387,14 @@ export default function StudentScanner({ onBack, pinValue }: Props) {
         face_frame_url: c.faceFrameUrl || null,
         is_mock_location: false
       })
+      .select('id')
+      .single()
 
     setTimeout(() => setScanPhase('success'), 800)
+
+    if (inserted) {
+      // Automatic parent email notification has been disabled so only teachers can send it manually.
+    }
   }
 
   function cleanupLiveness() {
@@ -374,6 +424,7 @@ export default function StudentScanner({ onBack, pinValue }: Props) {
     setLivenessReason('')
     setLivenessProgress(0)
     setLivenessResult('scanning')
+    setEmailStatus('idle')
     setScanPhase('idle')
     checkGeo()
   }
@@ -387,7 +438,6 @@ export default function StudentScanner({ onBack, pinValue }: Props) {
           <span>ACLC Ormoc · Attendance</span>
         </div>
       </div>
-
       {scanPhase === 'idle' && (
         <div className="scanner-body">
           <div className="geo-check">📍 <span>{geoText}</span></div>

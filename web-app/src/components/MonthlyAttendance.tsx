@@ -26,7 +26,7 @@ export default function MonthlyAttendance({ selectedSection }: Props) {
   const [loading, setLoading] = useState(false)
   const [undoStack, setUndoStack] = useState<HistoryEntry[]>([])
   const [redoStack, setRedoStack] = useState<HistoryEntry[]>([])
-  const [csvHelp, setCsvHelp] = useState(false)
+
   const [showCsvInput, setShowCsvInput] = useState(false)
   const [csvText, setCsvText] = useState('')
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -210,24 +210,63 @@ h3{margin-top:24px}
     if (lines.length < 2) { alert('CSV must have a header row and at least one student name.'); return }
     const names = lines.slice(1).map(l => l.split(',')[0].replace(/"/g, '').trim()).filter(n => n)
     if (!names.length) { alert('No student names found in CSV.'); return }
-    const { data: teachers } = await supabase().from('teachers').select('auth_user_id').limit(1)
+
+    const { data: teachers, error: teacherErr } = await supabase().from('teachers').select('auth_user_id').limit(1)
+    if (teacherErr) { alert('Failed to look up teacher: ' + teacherErr.message); return }
     const teacherId = teachers?.[0]?.auth_user_id
     if (!teacherId) { alert('No teacher configured.'); return }
+
     let added = 0
+    let skipped = 0
+    const failures: string[] = []
+
     for (const name of names) {
-      const { data: existing } = await supabase()
+      const { data: existing, error: lookupErr } = await supabase()
         .from('device_registrations')
-        .select('id').eq('student_name', name).eq('section', selectedSection)
-        .neq('status', 'revoked').maybeSingle()
-      if (!existing) {
-        await supabase().from('device_registrations').insert({
-          student_name: name, section: selectedSection, device_identifier: '', status: 'pending',
+        .select('id')
+        .eq('student_name', name)
+        .eq('section', selectedSection)
+        .neq('status', 'revoked')
+        .maybeSingle()
+
+      if (lookupErr) {
+        failures.push(`${name} (lookup failed: ${lookupErr.message})`)
+        continue
+      }
+
+      if (existing) {
+        skipped++
+        continue
+      }
+
+      const sid = 'csv-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
+      const { error: insertErr } = await supabase()
+        .from('device_registrations')
+        .insert({
+          student_name: name,
+          section: selectedSection,
+          student_id: sid,
+          device_identifier: '',
+          status: 'pending',
+          teacher_id: teacherId,
         })
+
+      if (insertErr) {
+        failures.push(`${name} (${insertErr.message})`)
+      } else {
         added++
       }
     }
-    loadData()
-    if (added > 0) alert(`Added ${added} new student(s) to ${selectedSection}.`)
+
+    await loadData()
+
+    if (failures.length > 0) {
+      alert(`Added ${added} student(s), skipped ${skipped} duplicate(s).\n\nFailed (${failures.length}):\n${failures.join('\n')}`)
+    } else if (added > 0) {
+      alert(`Added ${added} new student(s) to ${selectedSection}.`)
+    } else {
+      alert(`No new students added — ${skipped} were already in ${selectedSection}.`)
+    }
   }
 
   async function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
@@ -260,17 +299,16 @@ h3{margin-top:24px}
             <button className="btn-small" onClick={exportExcel}>📥 Download Excel</button>
             <button className="btn-small" onClick={exportPdf}>📄 PDF</button>
             <button className="btn-small" onClick={handleUpload}>📤 Upload CSV</button>
-            <button className="btn-small" onClick={() => setCsvHelp(true)} style={{ minWidth: 32, padding: '4px 10px', fontWeight: 800, fontSize: 14 }}>?</button>
             <button className="btn-small" onClick={() => setShowCsvInput(v => !v)}>{showCsvInput ? '✕ Close' : '✎ Paste CSV'}</button>
             <input ref={fileInputRef} type="file" accept=".csv" style={{ display: 'none' }} onChange={handleFile} />
           </div>
         )}
         {showCsvInput && (
-          <div style={{ marginTop: 12, display: 'flex', gap: 8, alignItems: 'flex-start' }}>
-            <textarea value={csvText} onChange={e => setCsvText(e.target.value)} rows={4}
+          <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <textarea value={csvText} onChange={e => setCsvText(e.target.value)} rows={6}
               placeholder={`Name\n"Juan Dela Cruz"\n"Maria Santos"`}
-              style={{ flex: 1, minHeight: 80, resize: 'vertical', background: 'var(--off)', border: '1px solid var(--border)', borderRadius: 10, padding: '10px 14px', fontSize: 13, fontFamily: 'monospace', color: 'var(--text)' }} />
-            <button className="btn-primary" onClick={() => { addStudentsFromCsv(csvText); setCsvText(''); setShowCsvInput(false) }} style={{ whiteSpace: 'nowrap', alignSelf: 'center' }}>Parse</button>
+              style={{ width: '100%', minHeight: 140, resize: 'vertical', background: 'var(--off)', border: '1px solid var(--border)', borderRadius: 10, padding: '12px 14px', fontSize: 13, fontFamily: 'monospace', color: 'var(--text)', boxSizing: 'border-box' }} />
+            <button className="btn-primary" onClick={() => { addStudentsFromCsv(csvText); setCsvText(''); setShowCsvInput(false) }} style={{ alignSelf: 'flex-end' }}>Parse</button>
           </div>
         )}
       </div>
@@ -311,25 +349,6 @@ h3{margin-top:24px}
         </div>
       )}
 
-      {csvHelp && (
-        <div className="img-preview-overlay" onClick={() => setCsvHelp(false)}>
-          <div onClick={e => e.stopPropagation()} style={{ background: 'var(--card)', borderRadius: 16, padding: 28, maxWidth: 420, width: '90%', margin: '0 auto', position: 'relative', top: '20%' }}>
-            <div style={{ fontFamily: "'Sora','Inter',sans-serif", fontSize: 18, fontWeight: 800, color: 'var(--text)', marginBottom: 4 }}>CSV Format</div>
-            <div style={{ fontSize: 13, color: 'var(--muted)', marginBottom: 16 }}>Upload a .csv file with student names in the first column:</div>
-            <div style={{ background: 'var(--off)', borderRadius: 10, padding: 14, fontFamily: 'monospace', fontSize: 13, lineHeight: 1.8, color: 'var(--text)' }}>
-              Name<br />
-              "Juan Dela Cruz"<br />
-              "Maria Santos"<br />
-              "Jose Rizal"<br />
-              …
-            </div>
-            <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 14, lineHeight: 1.5 }}>
-              First row is the header (skipped). Each row after adds a pending student registration under the selected section. Duplicate names are ignored.
-            </div>
-            <button className="btn-primary mt24" onClick={() => setCsvHelp(false)} style={{ width: '100%' }}>Got it</button>
-          </div>
-        </div>
-      )}
     </div>
   )
 }

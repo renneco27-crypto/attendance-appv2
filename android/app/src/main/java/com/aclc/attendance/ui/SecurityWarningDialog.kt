@@ -20,6 +20,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.ComposeView
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import androidx.activity.ComponentActivity
 import com.aclc.attendance.security.SecurityResult
 
 @Composable
@@ -111,16 +115,6 @@ fun SecurityWarningContent(
                 }
             }
 
-            if (result.isUsbDebuggingEnabled) {
-                Spacer(modifier = Modifier.height(12.dp))
-                Text(
-                    text = "⚠ USB Debugging is also enabled",
-                    fontSize = 13.sp,
-                    color = Color(0xFFE65100),
-                    textAlign = TextAlign.Center
-                )
-            }
-
             Spacer(modifier = Modifier.height(24.dp))
 
             Button(
@@ -190,6 +184,9 @@ fun createBlockingWarningDialog(
     }
 
     val composeView = ComposeView(context).apply {
+        setViewTreeLifecycleOwner(context as? ComponentActivity)
+        setViewTreeViewModelStoreOwner(context as? ComponentActivity)
+        setViewTreeSavedStateRegistryOwner(context as? ComponentActivity)
         setContent {
             MaterialTheme(
                 colorScheme = lightColorScheme()

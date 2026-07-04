@@ -1,0 +1,5 @@
+{
+	"appId": "com.aclc.attendance",
+	"appName": "ACLC Attendance",
+	"webDir": "web-app/dist"
+}
